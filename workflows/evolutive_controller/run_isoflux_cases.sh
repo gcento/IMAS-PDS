@@ -20,8 +20,8 @@
 # RUN_TIMEOUT=<s>  time limit of the run inside the job (default 4500 s: 4 s of plasma at ~6.5 min of wall time per
 #                  plasma second, plus ~10 min of MATLAB init). The 10 s cases (*_long) need ~75 min of plasma plus the
 #                  init: submit them with --time=02:00:00 and --export=ALL,PDS_REPO=<repo>,RUN_TIMEOUT=6000.
-# MATLAB controller inits are serialised with the mkdir lock cases/runs/psc5_init.lockdir (shared with run_psc_cases.sh
-# and controllers/CCS/mcls/model_build/build_mcls_controller.sh: the inits regenerate the same PCS *.sldd).
+# MATLAB controller inits are serialised with the mkdir lock cases/runs/psc5_init.lockdir (shared with run_psc_cases.sh:
+# the inits regenerate the same PCS *.sldd).
 #SBATCH -J isoflux
 #SBATCH --partition=all
 #SBATCH --time=01:30:00
@@ -36,9 +36,8 @@ export PDS_REPO
 cd "$PDS_REPO"
 source /usr/share/lmod/lmod/init/bash
 module use /work/projects/pds/modules/all
-# Pinned: PDS/1.1 (IMAS-MUSCLE3 1.0.1.dev133) recorder rejects the 's' recorder ports of this
-# workflow ("recorder ports must be f_init, not s"); the reference runs used PDS/1.0.
-module load PDS/1.0
+# The recorders listen on f_init ports, which IMAS-MUSCLE3 1.0.0 (PDS/1.0) cannot serve (bin/pds-run-case.sbatch refuses it).
+module load PDS/1.2.1
 echo "HEAD $(git rev-parse --short HEAD) (+ uncommitted: $(git status --short | wc -l) entries)"
 CASES="isoflux_off isoflux_xp isoflux_lim_off isoflux_lim isoflux_off_long isoflux_xp_long isoflux_xp_fs2 isoflux_xp_refxp isoflux_off_rz isoflux_xp_rz isoflux_lim_off_cc isoflux_lim_cc"
 V=${1:?CASE must be one of: $CASES}

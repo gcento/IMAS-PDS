@@ -50,9 +50,9 @@ git -C "$P" show 8b30ca4b:device_lib/MCLS/MCLS_functions/ReadMCmode.m | diff - R
 ```
 
 To re-extract after a library update: run the same commands on the new commit, re-apply the three code changes above if code
-generation still needs them, update this file, re-export the defaults with `../tools/mat_to_yaml_mcls.py`, and rebuild the
-controller model with `controllers/CCS/mcls/model_build/build_mcls_controller.sh` (the script is embedded in
-`controllers/CCS/pcssp_controller_and_ps_mcls.slx` at build time; MCLS.m is not read at run time).
+generation still needs them, update this file, re-export the defaults with `../tools/mat_to_yaml_mcls.py`, and paste the new
+MCLS.m into the MATLAB Function block `MCLS/MCLS_on/MCLS` of `controllers/CCS/pcssp_controller_and_ps.slx` (the script is
+embedded in the model; MCLS.m is not read at run time, only by `../tests/test_mcls_block_standalone.m`).
 
 ## How PDS uses them
 

@@ -7,11 +7,15 @@
 %    blocks (muscle_nice2control.m, muscle_control2nice.m). The model runs from t = 0 on NICE's steps:
 %    plasma time = Simulink time + t_start.
 %
-% Options: psc_enabled = 1 configures the PSC block (pulse supervision) from psc_config_dir. 
-%          mcls_enabled = 1 (needs psc_enabled) runs pcssp_controller_and_ps_mcls: the same model plus the MCLS
+% Options: psc_enabled = 1 configures the PSC block (pulse supervision) from psc_config_dir; the model then takes
+%          Ip_ref, the coil references (psc_ref__CSPF_curr_ref, PS.xml trajectories), Rpl_ref / Zpl_ref and Gaps_ref
+%          from the PSC outputs, the From Workspace timeseries below staying the references without PSC and the
+%          first-tick fallback of the stop-on-loss guard.
+%          mcls_enabled = 1 (needs psc_enabled) activates the choice MCLS_on of the Variant Subsystem MCLS: the modes
+%          of KCURR, RZIp, VS and shapeIp come from the MCLS mode table (mcls_config). With 0 the choice MCLS_off gives
+%          them the constants set below from the settings (IpControlMode_KCURR, VSControlMode, ShapeIpControlMode, ...).
 
 fprintf('Controller Initialization\n')
-DEBUG_LOG = true;       % writes simulink_log.csv in the run directory (columns: sig, below)
 
 if isempty(getenv('PCS_PATH'))
     error('PCS_PATH environment variable not set');
@@ -38,9 +42,8 @@ if instance.reuse_instance()
     equilibrium = imas_deserialize(uint8(msg_eq.data), 'equilibrium');
     msg_pfa = instance.receive("pf_active_in_f");
     pf_active = imas_deserialize(uint8(msg_pfa.data), 'pf_active');
-    t_start = equilibrium.time(1);  % Simulink time 0 (log_row.m, muscle_nice2control.m)
+    t_start = equilibrium.time(1);  % Simulink time 0 (log_row.m, mcls_log_row.m, muscle_nice2control.m, MCLS clock)
     t_max = equilibrium.time(end);  % stop time
-    t_offset = t_start;             % the same, for mcls_log_row.m and the MCLS clock (MCLS_clock_offset)
 
     %% settings (magnetic_controller.* in the ymmsl)
     setting = @(name, default) double(instance.get_setting(name, pyargs('default', default)));
@@ -62,12 +65,12 @@ if instance.reuse_instance()
     mcls_enabled = setting('mcls_enabled', 0);
     logger.info(sprintf('exchange period in_out_dt = %g s', in_out_dt));
 
-    controller_model = 'pcssp_controller_and_ps';
+    vs_kz_scaling = 1;      % scale of the VS zdot gain KZ per MCLS mode (controller_input_preprocess.m); MCLS: the table's
+    mcls_mode = 1;          % actual MCLS mode (mcls_log_row.m)
     if mcls_enabled
         if ~psc_enabled
             error('muscle_controller_NICE_IMAS_iter_init:mcls', 'mcls_enabled = 1 needs psc_enabled = 1');
         end
-        controller_model = 'pcssp_controller_and_ps_mcls';
         mcls_dir = fullfile(getenv('CONTROLLER_PATH'), 'mcls');
         addpath(mcls_dir, fullfile(mcls_dir, 'third_party'));
         mcls_config = char(instance.get_setting('mcls_config'));    % mode-table YAML (required)
@@ -75,8 +78,11 @@ if instance.reuse_instance()
         % mode table = the four Parameter data of the MCLS block
         [MCMode, StartingMode, NAlarms, NEnablingConditions, mcls_info] = mcls_load_table(mcls_config, ...
             fullfile(mcls_dir, 'mcls_library_defaults.yaml'), fullfile(getenv('RUN_DIR'), 'mcls_diary.txt'));
-        logger.info(sprintf('MCLS table %s: %d mode(s) [%s], StartingMode %d, shape guard enable %d; model %s', ...
-            mcls_config, numel(MCMode), strjoin(strtrim(mcls_info.MCModeNames), ', '), StartingMode, mcls_shape_enable, controller_model));
+        vs_kz_scaling = mcls_info.VSKzScaling;
+        mcls_mode = StartingMode;
+        logger.info(sprintf('MCLS table %s: %d mode(s) [%s], StartingMode %d, VS KZ scaling %s, shape guard enable %d', ...
+            mcls_config, numel(MCMode), strjoin(strtrim(mcls_info.MCModeNames), ', '), StartingMode, mat2str(vs_kz_scaling), ...
+            mcls_shape_enable));
     end
 
     %% shape control: controlled gaps, isoflux control points, limiter point
@@ -132,7 +138,7 @@ if instance.reuse_instance()
     psi_pts_ref = zeros(numel(RfluxCTRpts), n_slices);
     psi_lim_ref = zeros(1, n_slices);
 
-    ip_sign = sign(equilibrium.time_slice{1}.global_quantities.ip);
+    ip_sign = sign(equilibrium.time_slice{1}.global_quantities.ip);   % IMAS -> PCS frame (Ip > 0): currents, Ip, fluxes, voltages
     reference_current = [];
     for i = 1:length(pf_active.coil)
         reference_current = [reference_current, pf_active.coil{i}.current.data]; %#ok<AGROW>
@@ -142,7 +148,7 @@ if instance.reuse_instance()
     for i = 1:n_slices
         ts = equilibrium.time_slice{i};
         cc = ts.global_quantities.current_centre;
-        ip_ref(i) = abs(ts.global_quantities.ip);
+        ip_ref(i) = ip_sign * ts.global_quantities.ip;
         rpl_ref(i) = cc.r;
         zpl_ref(i) = cc.z;
         % gaps and X-point from the diagnostics actor, which writes every gap in every slice (NaN where not found)
@@ -211,16 +217,21 @@ if instance.reuse_instance()
     Zxp_ref = timeseries(zxp_ref, t_ref);
     Gaps_ref = timeseries(gaps_ref, t_ref);
     dPsi_ref = timeseries(dpsi_ref, t_ref);
-    CSPF_curr_ref = timeseries(reference_current, t_ref);
+    CSPF_curr_ref = timeseries(reference_current, t_ref);   % From Workspace reference (14 coils); with psc_enabled the model takes psc_ref__CSPF_curr_ref (11) from the PSC
 
     %% fixed parameters (Constant blocks on the module inputs)
     schedulingVar_KCURR = 0;                    % KCURR gain region
     IpControlMode_RZIp = 0;                     % RZIp without Ip control (its scheduling variable is measured)
-    RZIp_R_sign = setting('RZIp_R_sign', 1);    % signs of the R and Z errors fed to RZIp_CCS, 1 in the controller frame
-    RZIp_Z_sign = setting('RZIp_Z_sign', RZIp_R_sign);
-    VSIpScaling = 1;                            % VS action scaled with 1 Ip_ref, 2 Ip_est
+    VSIpScaling = 1;                            % VS action scaled with 1 Ip_ref, 2 Ip_est (MCLS_off; MCLS_on takes both scalings from the mode table)
     SchedulingVar_ShapeContr = VSControlMode;   % gain region of shapeIp_CCS (its two regions are identical today)
-    SCIpScaling = setting('SC_Ip_scaling', 1);  % shape action scaled with 0 nominal Ip, 1 Ip_ref, 2 Ip_est
+    SCIpScaling = setting('SC_Ip_scaling', 1);  % shape action scaled with 0 nominal Ip, 1 Ip_ref, 2 Ip_est (MCLS_off; MCLS_on: the table, checked below)
+    if mcls_enabled && ~mcls_shape_enable && any([MCMode.SCIpScaling] ~= SCIpScaling)
+        k = find([MCMode.SCIpScaling] ~= SCIpScaling);
+        error('muscle_controller_NICE_IMAS_iter_init:mcls', ['mode(s) %s: table SCIpScaling %s differs from SC_Ip_scaling %g; MCLS_on ' ...
+              'always takes the Ip-scaling selector from the table (MCLS out:5 -> ShapeIp in:17), so with the shape mode held by the ' ...
+              'overlay setting shape_control the table SCIpScaling must equal SC_Ip_scaling (or set mcls_shape_enable 1)'], ...
+              strjoin(strtrim(mcls_info.MCModeNames(k)), ', '), mat2str([MCMode(k).SCIpScaling]), SCIpScaling);
+    end
     xp_flux_at_ref = setting('xp_flux_at_ref', 0);   % 1: mode-3 psi_xp at the reference X-point (muscle_nice2control.m)
     if xp_flux_at_ref && ShapeIpControlMode == 3
         logger.info(['xp_flux_at_ref = 1: psi_xp read at the reference X-point; without a saddle in NICE, ' ...
@@ -232,7 +243,7 @@ if instance.reuse_instance()
     % for the analysis of a run: isoflux settings and references; isoflux_log.csv gets one row per step
     % (muscle_nice2control.m)
     save(fullfile(getenv('RUN_DIR'), 'isoflux_refs.mat'), 'RfluxCTRpts', 'ZfluxCTRpts', 'dpsi_ref', 'rxp_ref', 'zxp_ref', ...
-         't_ref', 't_start', 'ip_sign', 'SCIpScaling', 'xp_flux_at_ref', 'RZIp_R_sign', 'RZIp_Z_sign', 'R_lim', 'Z_lim', 'lim_point');
+         't_ref', 't_start', 'ip_sign', 'SCIpScaling', 'xp_flux_at_ref', 'R_lim', 'Z_lim', 'lim_point');
     f = fopen(fullfile(getenv('RUN_DIR'), 'isoflux_log.csv'), 'w');
     fprintf(f, 't,%s,psi_xp,r_xp,z_xp,zpl,ip,psi_lim\n', strjoin(compose('flux_%d', 1:8), ','));
     fclose(f);
@@ -257,6 +268,7 @@ if instance.reuse_instance()
     SCDconf_setConf('pcssp_Simulation', 'configurations_container_pcssp.sldd');   % 'configurationSettings' for the RZIp wrapper
 
     %% model: its data dictionary links the modules' dictionaries and the base workspace
+    controller_model = 'pcssp_controller_and_ps';   % with the MCLS as the Variant Subsystem MCLS (mcls_enabled)
     top_dd_file = fullfile(fileparts(which([controller_model '.slx'])), [controller_model '.sldd']);
     if isfile(top_dd_file)
         top_dd = Simulink.data.dictionary.open(top_dd_file);
@@ -299,34 +311,33 @@ if instance.reuse_instance()
                arrayfun(@(k) sprintf('cond_%d', k), 1:NEnablingConditions, 'UniformOutput', false)];
         f = fopen(mcls_csv, 'w');  fprintf(f, '%s\n', strjoin(hdr, ','));  fclose(f);
     end
-    if DEBUG_LOG        % simulink_log.csv (log_row.m): the inputs of the logger Mux, in its order, with their widths
-        csv_file = fullfile(getenv('RUN_DIR'), 'simulink_log.csv');
-        if exist(csv_file, 'file'), delete(csv_file); end
-        sig = {'KCURR_CSPF_ctrl_e', 11; 'KCURR_Ip_ctrl_e', 1; 'KCURR_residual_ctrl_e', 11; 'KCURR_actual_ref', 11
-               'RZIp_CSPF_curr_cmd', 11; 'RZIp_VS1_cmd', 1; 'VS_VS1_cmd', 1; 'VS_VS3_cmd', 1
-               'Shape_CSPF_curr_cmd', 11; 'Shape_VS_decoupling', 11; 'Output_total', 14; 'CSPF_curr_ref', 11
-               'Zdot', 1; 'Ip_ref', 1; 'Z_ref', 1; 'R_ref', 1; 'ip', 1; 'zpl', 1
-               'gaps', numel(GAP_LIST); 'gaps_ref', numel(GAP_LIST); 'rxp', 1; 'zxp', 1; 'rxp_ref', 1; 'zxp_ref', 1
-               'flux_ctrl', 8; 'flux_lim', 1; 'flux_xp', 1
-               'psc_segment', 1; 'psc_ip_too_high', 1; 'psc_end_of_flux', 1; 'psc_z_excursion', 1};
-        h = cell(1, size(sig, 1));      % columns of each signal: its name, or name_1 ... name_n
-        for k = 1:size(sig, 1)
-            h{k} = sig(k, 1);
-            if sig{k,2} > 1
-                h{k} = compose([sig{k,1} '_%d'], 1:sig{k,2});
-            end
+    % simulink_log.csv (log_row.m): the inputs of the logger Mux, in its order, with their widths
+    csv_file = fullfile(getenv('RUN_DIR'), 'simulink_log.csv');
+    if exist(csv_file, 'file'), delete(csv_file); end
+    sig = {'KCURR_CSPF_ctrl_e', 11; 'KCURR_Ip_ctrl_e', 1; 'KCURR_residual_ctrl_e', 11; 'KCURR_actual_ref', 11
+           'RZIp_CSPF_curr_cmd', 11; 'RZIp_VS1_cmd', 1; 'VS_VS1_cmd', 1; 'VS_VS3_cmd', 1
+           'Shape_CSPF_curr_cmd', 11; 'Shape_VS_decoupling', 11; 'Output_total', 14; 'CSPF_curr_ref', 11
+           'Zdot', 1; 'Ip_ref', 1; 'Z_ref', 1; 'R_ref', 1; 'ip', 1; 'zpl', 1
+           'gaps', numel(GAP_LIST); 'gaps_ref', numel(GAP_LIST); 'rxp', 1; 'zxp', 1; 'rxp_ref', 1; 'zxp_ref', 1
+           'flux_ctrl', 8; 'flux_lim', 1; 'flux_xp', 1
+           'psc_segment', 1; 'psc_ip_too_high', 1; 'psc_end_of_flux', 1; 'psc_z_excursion', 1};
+    h = cell(1, size(sig, 1));      % columns of each signal: its name, or name_1 ... name_n
+    for k = 1:size(sig, 1)
+        h{k} = sig(k, 1);
+        if sig{k,2} > 1
+            h{k} = compose([sig{k,1} '_%d'], 1:sig{k,2});
         end
-        h = [{'t'}, h{:}];
-        f = fopen(csv_file, 'w');  fprintf(f, '%s\n', strjoin(h, ','));  fclose(f);
     end
+    h = [{'t'}, h{:}];
+    zref_col = find(strcmp(h, 'Z_ref')) - 1;   % column of Z_ref in the logger vector: log_row.m keeps the last value as psc_zpl_ref (guard of muscle_nice2control.m)
+    f = fopen(csv_file, 'w');  fprintf(f, '%s\n', strjoin(h, ','));  fclose(f);
 
     %% simulation
     in = Simulink.SimulationInput(controller_model);
     in = in.setModelParameter('StartTime', '0', 'StopTime', num2str(t_max - t_start, 12));
-    in = in.setModelParameter('SaveOutput', 'on');
     fprintf('Start closed loop\n')
     tic;
-    logs = sim(in);
+    sim(in);
     close_system(controller_model, 0);
     simulation_time = toc;
     plasma_duration = t_max - t_start;

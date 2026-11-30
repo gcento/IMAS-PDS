@@ -1,6 +1,7 @@
-function [coils_current,rpl,zpl,zdot,ip,r_xp,z_xp,psi_xp,PsiLimiter,flux_contr,gaps,li3,schedulingVar_RZIp,t_out,stop_signal] = muscle_nice2control()
+function [coils_current,rpl,zpl,zdot,ip,r_xp,z_xp,psi_xp,PsiLimiter,flux_contr,gaps,li3,schedulingVar_RZIp,islimiter,t_out,stop_signal] = muscle_nice2control()
 % Receives the NICE equilibrium and pf_active from MUSCLE3 and returns the controller
 % measurements. Called by the CODAC_input block at every step.
+% islimiter (MCLS islimiter_est) is the 14th output, before t_out and stop_signal, as the CODAC_input block expects.
 
 instance = evalin('base','instance');
 logger = evalin('base','logger');
@@ -8,6 +9,7 @@ logger = evalin('base','logger');
 persistent last         % the last valid measurements, in the order of the outputs
 persistent last_t_out finished
 persistent F_flux       % psi interpolant on NICE's mesh, built once
+persistent guard        % loss-of-control check: settings, consecutive rejected steps, last change of the current centre [r z t]
 
 %% initialization
 coils_current = zeros(14,1);
@@ -25,10 +27,11 @@ li3 = 0;
 schedulingVar_RZIp = zeros(3,1);    % [t, li3, elongation]
 t_out = 0;
 stop_signal = 0;
+islimiter = 0;          % 1 limited, 0 diverted (boundary.type); diverted until NICE sets the type
 
 % start from the last measurements: what is not found below keeps its last value
 if ~isempty(last)
-    [coils_current,rpl,zpl,zdot,ip,r_xp,z_xp,psi_xp,PsiLimiter,flux_contr,gaps,li3,schedulingVar_RZIp] = last{:};
+    [coils_current,rpl,zpl,zdot,ip,r_xp,z_xp,psi_xp,PsiLimiter,flux_contr,gaps,li3,schedulingVar_RZIp,islimiter] = last{:};
     t_out = last_t_out;
 end
 
@@ -64,10 +67,21 @@ end
 equilibrium = imas_deserialize(uint8(msg_eq.data), 'equilibrium');
 pf_active = imas_deserialize(uint8(msg_pfa.data), 'pf_active');
 
+% stop the run when control is lost (a setting at 0 disables its check)
+if isempty(guard)
+    s = @(name, default) double(instance.get_setting(name, pyargs('default', default)));
+    guard = struct('on', s('stop_on_loss', 1), 'nmax', s('stop_rejected_steps', 3), 'window', s('stop_frozen_time', 0.1), ...
+        'tol', s('stop_frozen_tol', 1e-6), 'zmax', s('stop_z_error', 0.5), 'nrej', 0, 'anchor', []);
+end
+
 % a rejected NICE step (output_flag = -1) repeats the previous state: keep the last measurements
 eq_flag = double(equilibrium.code.output_flag);
 pfa_flag = double(pf_active.code.output_flag);
 rejected = (~isempty(eq_flag) && eq_flag(1) == -1) || (~isempty(pfa_flag) && pfa_flag(1) == -1);
+guard.nrej = rejected * (guard.nrej + 1);
+if guard.on && guard.nmax > 0 && guard.nrej >= guard.nmax
+    stop_run(logger, t_out, sprintf('%d consecutive NICE steps rejected (output_flag -1)', guard.nrej));
+end
 if rejected && ~isempty(last)
     logger.warning(sprintf('muscle_nice2control: output_flag=-1 at t=%g, holding the last measurements', t_out));
     return
@@ -90,6 +104,30 @@ zpl = cc.z;
 zdot = cc.velocity_z;
 li3 = gq.li_3;
 schedulingVar_RZIp = [t_out; li3; bd.elongation];
+% boundary.type: 0 limiter, 1 diverted; unset (-999999999 or []) keeps the last value
+if isscalar(bd.type) && any(bd.type == [0 1])
+    islimiter = double(bd.type == 0);
+end
+
+% NICE accepts steps but the current centre no longer moves, or it is far from the reference
+if guard.on
+    if isempty(guard.anchor) || max(abs([rpl zpl] - guard.anchor(1:2))) > guard.tol
+        guard.anchor = [rpl zpl t_out];
+    elseif guard.window > 0 && t_out - guard.anchor(3) >= guard.window
+        stop_run(logger, t_out, sprintf('current centre frozen at (R, Z) = (%.4f, %.4f) m since t=%.4f s', rpl, zpl, guard.anchor(3)));
+    end
+    % Z reference = the model's Zpl_ref of the previous tick (logged by log_row.m: with psc_enabled the PSC bus, the PS.xml
+    % trajectory of the active segment, else the init's timeseries), the init's design-run timeseries before the first logged tick
+    if evalin('base', 'exist(''psc_zpl_ref'', ''var'')')
+        z_ref = evalin('base', 'psc_zpl_ref');
+    else
+        z_ref = interp1(evalin('base', 't_ref'), evalin('base', 'zpl_ref'), t_out - evalin('base', 't_start'));
+    end
+    z_err = zpl - z_ref;
+    if guard.zmax > 0 && abs(z_err) > guard.zmax
+        stop_run(logger, t_out, sprintf('|Z_cc - Z_ref| = %.3f m above stop_z_error = %g m', abs(z_err), guard.zmax));
+    end
+end
 
 for k = 1:numel(pf_active.coil)
     coil = struct(pf_active.coil{k});
@@ -170,5 +208,12 @@ f = fopen(fullfile(getenv('RUN_DIR'), 'isoflux_log.csv'), 'a');
 if f >= 0
     fprintf(f, '%.6f', t_out);  fprintf(f, ',%.9g', flux_contr(1:8), psi_xp, r_xp, z_xp, zpl, ip, PsiLimiter);  fprintf(f, '\n');  fclose(f);
 end
-last = {coils_current,rpl,zpl,zdot,ip,r_xp,z_xp,psi_xp,PsiLimiter,flux_contr,gaps,li3,schedulingVar_RZIp};
+last = {coils_current,rpl,zpl,zdot,ip,r_xp,z_xp,psi_xp,PsiLimiter,flux_contr,gaps,li3,schedulingVar_RZIp,islimiter};
+end
+
+function stop_run(logger, t, reason)
+% error(): the actor exits with code 1 and the MUSCLE3 manager stops the other instances
+msg = sprintf('muscle_nice2control: control lost at t=%.4f s: %s. Stopping the run (magnetic_controller.stop_on_loss = 0 disables this).', t, reason);
+logger.error(msg);
+error('%s', msg);
 end

@@ -12,13 +12,13 @@ Example that plots the following:
 import logging
 
 import holoviews as hv
-import matplotlib.pyplot as plt
 import numpy as np
 import panel as pn
 import param
 import xarray as xr
 from imas_muscle3.visualization.base_plotter import BasePlotter
 from imas_muscle3.visualization.base_state import BaseState
+from matplotlib.figure import Figure
 
 # Picked up by name (not called here) by the dashboard's recorder viewer.
 from imas_muscle3.visualization.md_loader import init_state  # noqa: F401
@@ -354,18 +354,16 @@ class Plotter(BasePlotter):
             z = z[0, :]
         psi = equilibrium_data.psi.values
 
-        fig, ax = plt.subplots()
-        try:
-            trics = ax.tricontour(r, z, psi, levels=levels)
-            return hv.Contours(self._extract_contour_segments(trics), vdims="psi")
-        finally:
-            plt.close(fig)
+        # A private Figure, not pyplot: with a display pyplot opens a Tk figure, and Tk
+        # aborts (Tcl_AsyncDelete) when a dashboard thread other than its own deletes it.
+        trics = Figure().add_subplot().tricontour(r, z, psi, levels=levels)
+        return hv.Contours(self._extract_contour_segments(trics), vdims="psi")
 
     def _extract_contour_segments(self, tricontour):
         """Extracts contour segments from matplotlib tricontour.
 
         Args:
-            tricontour: Output from plt.tricontour.
+            tricontour: Output of Axes.tricontour.
 
         Returns:
             Segment dictionaries with 'x', 'y', and 'psi'.

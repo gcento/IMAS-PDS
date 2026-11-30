@@ -38,7 +38,7 @@ python "$PDS_REPO/preprocessing/dina/convert_dina_data_to_input.py" \
   --sink_uri "imas:hdf5?path=$OUT" \
   ${MD_OUT:+--md_sink_uri "imas:hdf5?path=$MD_OUT"} \
   --n_timeslices "${3:-41}"
-
+  #--n_timeslices "${3:-${N_TIMESLICES:-41}}"
 # Opening an entry, even read-only, rewrites its master.h5 unless the file is read-only, and
 # several actors of one run read these entries at once, racing on that write.
 chmod a-w "$OUT"/*.h5 ${MD_OUT:+"$MD_OUT"/*.h5}

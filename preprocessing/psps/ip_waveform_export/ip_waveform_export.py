@@ -3,7 +3,7 @@
 
     python3 ip_waveform_export.py --yaml examples/ip_105073_like.yaml --out-dir out \
         [--refgen] [--psps-json] [--psps-dto] [--ids [--dd-version 4.0.0]] [--stop-id 99] \
-        [--refgen-eh-example] [--psc-config] [--cut-at T] \
+        [--refgen-eh-example] [--psc-config] [--cut-at T] [--coil-run SEG=RUN] \
         [--validate [--limits limits/ip_limits_example.yaml]]
 
 Without an export flag, --refgen and --psps-json are written (unless --validate
@@ -14,7 +14,8 @@ examples/ip_105073_like_with_exceptions.yaml. --psc-config (PROPOSAL, PSC-3)
 writes the four PSC mask files into <out-dir>/psc_config_<name>/ from the
 'psc:', 'events:' and 'exception_handling:' blocks (examples/ip_105073_psc.yaml).
 --cut-at T (D20) starts the schedule at designer time T (PSC clock t = 0) for
-every export. --psps-dto writes <name>_psps_dto.json in the implemented PSPS
+every export. --coil-run SEG=RUN[@T0] gives --psps-dto and --psc-config the coil
+currents of a segment from an inverse run (needs imas-python). --psps-dto writes <name>_psps_dto.json in the implemented PSPS
 exchange format psps-dto/v1.0/JSON (schema of the 2026-11-09 qualification-server
 mock) and <name>_psps_dto_extended.json (the same typed document plus what that
 schema cannot hold, listed in its properties.extensions). With
@@ -63,6 +64,16 @@ def main(argv: list[str] | None = None) -> int:
         "--psps-dto",
         action="store_true",
         help="write <name>_psps_dto.json (psps-dto/v1.0/JSON) + <name>_psps_dto_extended.json",
+    )
+    ap.add_argument(
+        "--coil-run",
+        action="append",
+        default=[],
+        metavar="SEGMENT=RUN_DIR[@T0]",
+        help="--psps-dto and --psc-config: coil currents of SEGMENT from the inverse "
+        "run RUN_DIR (out_nice pf_active, needs imas-python; --psc-config also the "
+        "current centre and gap references of its equilibrium); T0 = run time of the "
+        "segment start (default: its design start)",
     )
     ap.add_argument(
         "--ids",
@@ -141,6 +152,11 @@ def main(argv: list[str] | None = None) -> int:
             print(e, file=sys.stderr)
             return 2
         print("Cut        :", cut_note(design))
+    runs = {}
+    for spec in args.coil_run:
+        seg, _, run = spec.partition("=")
+        run, _, t0 = run.partition("@")
+        runs[seg] = (run, float(t0) if t0 else None)
     if args.validate:
         limits = load_limits(args.limits)
         violations = check(design, limits)
@@ -170,7 +186,7 @@ def main(argv: list[str] | None = None) -> int:
         from ip_waveform_export.export_psc_config import write_psc_config
 
         try:
-            d = write_psc_config(design, out)
+            d = write_psc_config(design, out, runs or None)
         except ValidationError as e:
             print(e, file=sys.stderr)
             return 2
@@ -186,6 +202,10 @@ def main(argv: list[str] | None = None) -> int:
         )
 
         dto_design = design_from_pulse_design(design, {args.yaml: "converter YAML"})
+        if runs:
+            from ip_waveform_export.export_psps_dto import coil_currents_from_runs
+
+            dto_design = coil_currents_from_runs(dto_design, runs)
         for p in write_psps_dto(dto_design, out):
             print("PSPS DTO   :", p)
     if args.ids:

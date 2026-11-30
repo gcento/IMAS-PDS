@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import runpy
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -14,10 +15,13 @@ from ip_waveform_export.cut import cut_design, cut_note
 from ip_waveform_export.export_psc_config import (
     FILES,
     TYPE_ADDITIONS,
+    fill_unset,
     parse_psc,
     write_psc_config,
 )
+from ip_waveform_export.export_psps_dto import COILS, IMAS_TO_PCS_CURRENT_SIGN
 from ip_waveform_export.export_refgen_xml import IMAS_TO_PCS_IP_SIGN, write_refgen_xml
+from ip_waveform_export.predict_psc_waveform import predict
 from psxml_rules import parse_psxml, reconstruct, req
 
 TOOL = Path(__file__).resolve().parent.parent
@@ -40,6 +44,27 @@ def files(cut, tmp_path):
 
 def _strip(tag: str) -> str:
     return tag.split("}")[-1]
+
+
+def _cli():
+    import importlib.util
+
+    import ip_waveform_export as pkg  # noqa: F401  (package importable)
+
+    spec = req(
+        importlib.util.spec_from_file_location("cli", TOOL / "ip_waveform_export.py")
+    )
+    cli = importlib.util.module_from_spec(spec)
+    req(spec.loader).exec_module(cli)
+    return cli
+
+
+def _coil_run():
+    t = np.arange(70.0, 200.0, 2.5)
+    cur = {n: 1e3 * (k + 1) + 10.0 * k * t for k, n in enumerate(COILS)}
+    cur |= {"Rpl_ref": 6.0 + 1e-3 * t, "Zpl_ref": 0.5 - 1e-3 * t}
+    cur["Gaps_ref"] = np.stack([0.1 * (k + 1) + 1e-4 * t for k in range(6)], 1)
+    return t, cur
 
 
 # ----------------------------------------------------------------------------- D20 cut
@@ -243,9 +268,12 @@ def test_btree_priorities_and_watchdogs_match_schedule(files):
         assigns[-1].get("source") == "41"
         and assigns[-1].get("target") == "{current_segment}"
     )
-    par = top[1]
-    assert par.get("mainTask") == "1" and par[1].get("mainTask") == "-1"
-    soft_conds = [p.get("condition", "") for p in par[1]]
+    par = top[1]  # soft overlays before the nominal list, STOP last of the hard list:
+    # every watchdog target is entered in the tick of the watchdog (no re-exposed base)
+    assert par.get("mainTask") == "2" and par[0].get("mainTask") == "-1"
+    assert [p.get("condition") for p in top[2]][-1] == "{current_segment} == 99"
+    assert "99" not in str([p.get("condition") for p in par[1]])
+    soft_conds = [p.get("condition", "") for p in par[0]]
     assert soft_conds[0].startswith("{glb_ps__end_of_flux} == 1") and soft_conds[
         1
     ].startswith("{glb_ps__z_excursion} == 1")
@@ -300,6 +328,7 @@ def _variant(tmp_path, mutate):
             "type_addition",
         ),
         (lambda d: d["events"]["ip_too_high"].update(signal="ip_x"), "not declared"),
+        (lambda d: d["events"]["z_excursion"].update(reference="nope"), "not declared"),
         (lambda d: d["psc"]["references"]["Rpl_ref"].pop("source"), "source"),
         (
             lambda d: d["exception_handling"]["soft"][1].update(wd_target="flat-top"),
@@ -327,15 +356,7 @@ def test_debounce_warns(tmp_path):
 
 
 def test_cli_psc_config_with_cut(tmp_path, capsys):
-    import importlib.util
-
-    import ip_waveform_export as pkg  # noqa: F401  (package importable)
-
-    spec = importlib.util.spec_from_file_location("cli", TOOL / "ip_waveform_export.py")
-    spec = req(spec)
-    cli = importlib.util.module_from_spec(spec)
-    req(spec.loader).exec_module(cli)
-    rc = cli.main(
+    rc = _cli().main(
         [
             "--yaml",
             str(PSC_EXAMPLE),
@@ -350,6 +371,176 @@ def test_cli_psc_config_with_cut(tmp_path, capsys):
     d = tmp_path / "psc_config_ip_105073_psc"
     assert sorted(p.name for p in d.iterdir()) == sorted(FILES.values())
     assert "D20 window cut" in capsys.readouterr().out
+
+
+# ----------------------------------------------------------------------------- coil references
+def test_coil_constant_is_written_in_the_pcs_frame(files):
+    c, f = files
+    by_id = {s["attrib"]["id"]: s for s in parse_psxml(f["refgen"])["segments"]}
+    _, v = by_id["0"]["trajectories"]["CSPF_curr_ref"]["points"][0]
+    yaml_vals = req(c.psc)["references"]["CSPF_curr_ref"]["value"]
+    assert v == pytest.approx(IMAS_TO_PCS_CURRENT_SIGN * np.asarray(yaml_vals))
+    assert "PCS frame" in f["refgen"].read_text(encoding="ISO-8859-1")
+
+
+def test_schedule_comments_survive_a_double_dash_in_the_source(tmp_path):
+    def mutate(doc):
+        doc["psc"]["references"]["CSPF_curr_ref"]["source"] += " (--coil-run)"
+
+    d = write_psc_config(cut_design(_variant(tmp_path, mutate), T_CUT), tmp_path)
+    ET.parse(d / FILES["refgen"])
+    assert "- -coil-run" in (d / FILES["refgen"]).read_text(encoding="ISO-8859-1")
+
+
+def test_coil_runs_replace_constants_per_segment(cut, tmp_path):
+    t, cur = _coil_run()
+    d = write_psc_config(
+        cut,
+        tmp_path,
+        {"flat-top": ("runA", None), "ip_termination": ("runB", 90.0)},
+        read=lambda run: (t, cur),
+    )
+    by_id = {s["attrib"]["id"]: s for s in parse_psxml(d / FILES["refgen"])["segments"]}
+    for sid, t0, end in (("0", T_CUT, 10.5), ("41", 90.0, 2.5)):
+        pts = by_id[sid]["trajectories"]["CSPF_curr_ref"]["points"]
+        x, v = np.array([p[0] for p in pts]), np.array([p[1] for p in pts])
+        assert x[0] == 0 and x[-1] == pytest.approx(end)
+        for k, n in enumerate(COILS):
+            assert v[:, k] == pytest.approx(
+                IMAS_TO_PCS_CURRENT_SIGN * np.interp(x + t0, t, cur[n])
+            )
+        for n in (
+            "Rpl_ref",
+            "Zpl_ref",
+        ):  # declared scalar references of the run, as read
+            pts = by_id[sid]["trajectories"][n]["points"]
+            assert [p[0] for p in pts] == pytest.approx(x)
+            assert [p[1] for p in pts] == pytest.approx(np.interp(x + t0, t, cur[n]))
+        assert "Gaps_ref" not in by_id[sid]["trajectories"]  # not declared
+    assert len(by_id["0"]["trajectories"]["CSPF_curr_ref"]["points"]) > 2
+    assert by_id["41"]["trajectories"]["CSPF_curr_ref"]["ENTRY_RULE"] == "Step"
+    assert "CSPF_curr_ref" not in by_id["42"]["trajectories"]
+    assert "CSPF_curr_ref" not in by_id["99"]["trajectories"]
+    assert by_id["22"]["trajectories"] == {}
+    text = (d / FILES["refgen"]).read_text(encoding="ISO-8859-1")
+    assert "trajectories of inverse runs in flat-top, ip_termination" in text
+    assert "CSPF_curr_ref, Rpl_ref, Zpl_ref from runB at run time 90 s" in text
+    p = predict(cut, {"ip_too_high": [(T_CUT + 3.0, None)]}, psc_config_dir=d)
+    assert p.segment_id[-1] == 99
+
+
+def test_gap_reference_from_runs_needs_the_declared_dimension(tmp_path):
+    t, cur = _coil_run()
+
+    def gaps(n):
+        def mutate(doc):
+            doc["psc"]["references"]["Gaps_ref"] = {
+                "description": "gaps",
+                "source": "test",
+                "value": [0.1] * n,
+            }
+
+        return cut_design(_variant(tmp_path, mutate), T_CUT)
+
+    d = write_psc_config(
+        gaps(6), tmp_path, {"flat-top": ("runA", None)}, read=lambda run: (t, cur)
+    )
+    seg0 = parse_psxml(d / FILES["refgen"])["segments"][0]
+    pts = seg0["trajectories"]["Gaps_ref"]["points"]
+    assert np.array([p[1] for p in pts]) == pytest.approx(
+        np.stack(
+            [
+                np.interp(
+                    np.array([p[0] for p in pts]) + T_CUT, t, cur["Gaps_ref"][:, k]
+                )
+                for k in range(6)
+            ],
+            1,
+        )
+    )
+    with pytest.raises(ValidationError, match="6 columns, declared 5"):
+        write_psc_config(
+            gaps(5), tmp_path, {"flat-top": ("runA", None)}, read=lambda run: (t, cur)
+        )
+
+
+def test_fill_unset_interpolates_unset_gaps():
+    t = np.arange(5.0)
+    g = np.array([[1.0, -9e40], [2.0, 0.5], [np.nan, 0.7], [4.0, -9e40], [5.0, 0.9]])
+    with pytest.warns(UserWarning, match="gap 1: 1 slice"):
+        f = fill_unset(t, g, "gap")
+    assert f[:, 0] == pytest.approx([1, 2, 3, 4, 5])
+    assert f[:, 1] == pytest.approx([0.5, 0.5, 0.7, 0.8, 0.9])
+    with pytest.raises(ValueError, match="no slice"):
+        fill_unset(t, np.full((5, 1), np.nan), "gap")
+
+
+def test_event_reference_can_name_a_schedule_output(tmp_path):
+    def mutate(doc):
+        doc["events"]["z_excursion"]["reference"] = "Zpl_ref"
+
+    d = write_psc_config(cut_design(_variant(tmp_path, mutate), T_CUT), tmp_path)
+    root = ET.parse(d / FILES["glob"]).getroot()
+    code = {
+        m.get("output"): req(req(m.find(f"{GLOBMON_NS}SCRIPT")).get("code"))
+        for m in root.iter(f"{GLOBMON_NS}MONITORING")
+    }["glb_ps__z_excursion"]
+    assert code.startswith("abs({z_meas.value} - {Zpl_ref}) > 0.02")
+    keys = _keys(ET.parse(d / FILES["intf"]).getroot())
+    assert keys["Zpl_ref"][1]["value"] == "0.59340371"  # first-tick value of {Zpl_ref}
+    assert keys["CSPF_curr_ref"][1]["value"] == "0"
+
+
+def test_coil_runs_coverage_and_validation(cut, tmp_path):
+    t = np.linspace(T_CUT, T_CUT + 5.0, 4)
+    with pytest.warns(UserWarning, match="covers"):
+        d = write_psc_config(
+            cut,
+            tmp_path,
+            {"flat-top": ("runA", None)},
+            read=lambda run: (t, dict.fromkeys(COILS, t)),
+        )
+    seg0 = parse_psxml(d / FILES["refgen"])["segments"][0]
+    assert seg0["trajectories"]["CSPF_curr_ref"]["points"][-1][0] == pytest.approx(5.0)
+    with pytest.raises(ValidationError):
+        write_psc_config(
+            cut,
+            tmp_path,
+            {"nope": ("runA", None)},
+            read=lambda run: (t, dict.fromkeys(COILS, t)),
+        )
+    with pytest.raises(ValueError, match="cover the start"):
+        write_psc_config(
+            cut,
+            tmp_path,
+            {"flat-top": ("runA", None)},
+            read=lambda run: (t + 1.0, dict.fromkeys(COILS, t)),
+        )
+
+
+def test_cli_coil_run_feeds_psc_config(tmp_path, monkeypatch):
+    t, cur = _coil_run()
+    monkeypatch.setattr(
+        "ip_waveform_export.export_psc_config.run_signals", lambda run: (t, cur)
+    )
+    rc = _cli().main(
+        [
+            "--yaml",
+            str(PSC_EXAMPLE),
+            "--out-dir",
+            str(tmp_path),
+            "--psc-config",
+            "--cut-at",
+            str(T_CUT),
+            "--coil-run",
+            "flat-top=runA",
+            "--coil-run",
+            "ip_termination=runB@90",
+        ]
+    )
+    assert rc == 0
+    ps = parse_psxml(tmp_path / "psc_config_ip_105073_psc" / FILES["refgen"])
+    assert len(ps["segments"][0]["trajectories"]["CSPF_curr_ref"]["points"]) > 2
 
 
 def test_ids_records_psc_clock_offset(cut, tmp_path):
@@ -475,3 +666,193 @@ def test_hard_chain_validation(tmp_path, mutate, msg):
 
     with pytest.raises(ValidationError, match=msg):
         parse_psc(cut_design(_variant(tmp_path, m), T_CUT))
+
+
+# ----------------------------------------------------------------------------- Test 11 (2026-11-23)
+def _test11(doc):
+    """Hard eof_rampdown 21 -> relative eof_termination 42, ip_termination 41 from the entry, escalation."""
+    eh = doc["exception_handling"]
+    eh["soft"] = [s for s in eh["soft"] if s["name"] == "z_hold"]
+    eh["hard_sudden"].append({"event": "end_of_flux", "target": "eof_rampdown"})
+    eh["hard_sudden"].append(
+        {"event": "z_excursion", "target": "ip_termination"}
+        | {"from": ["eof_rampdown", "eof_termination"]}
+    )
+    eh["escalation"] = {"flat-top": 0, "z_hold": 1, "eof_rampdown": 2}
+    eh["escalation"] |= {"eof_termination": 2, "ip_termination": 3, "STOP": 4}
+    rel = {"relative": True, "to_value": 0.0, "hold_s": 0.5, "entry_rule": "Step"}
+    eh["hard"] = [
+        {"name": "eof_rampdown", "id": 21, "from_value": 15.07e6, "to_value": 14.07e6}
+        | {"ramp_s": 2.0, "entry_rule": "Step", "wd_target": "eof_termination"},
+        {"name": "eof_termination", "id": 42, "from_value": 14.07e6, "ramp_s": 3.0}
+        | rel,
+        {"name": "ip_termination", "id": 41, "from_value": 15.1e6, "ramp_s": 7.55}
+        | rel
+        | {"relative": False, "from_entry": True},
+    ]
+
+
+def test_relative_hard_segments_and_escalation(tmp_path):
+    c = cut_design(_variant(tmp_path, _test11), T_CUT)
+    d = write_psc_config(c, tmp_path)
+    bt = ET.parse(d / FILES["bt"]).getroot()
+    conds = {p.get("name"): req(p.get("condition")) for p in bt.iter("Precondition")}
+    assert conds["IpTooHighHrdEHSudden"].endswith(
+        "({current_segment} == 0 or {current_segment} == 21 or {current_segment} == 42)"
+    )
+    assert conds["EndOfFluxHrdEHSudden"].endswith("({current_segment} == 0)")
+    assert conds["ZHoldSftEH"].endswith("({current_segment} == 0)")
+    assert conds["ZExcursionHrdEHSudden"].endswith(
+        "({current_segment} == 21 or {current_segment} == 42)"
+    )
+    hard, off = req(bt.find("BehaviorTree/Parallel[@name='ParEofTermination']"))
+    assert (hard.get("signal"), hard.get("typeAddition")) == ("all", "replace")
+    assert (off.get("signal"), off.get("typeAddition")) == ("Ipl_ref", "silence,offset")
+    assert off.get("segmentID") == "142" and off.get("entryRule") == "Step"
+    for k in ("wd_time", "wd_target", "entryRule"):
+        assert hard.get(k) == off.get(k)
+    (act,) = req(bt.find("BehaviorTree[@ID='SubTreeIpTermination']"))
+    assert (act.get("typeAddition"), act.get("wd_time")) == ("replace", "8.05")
+    by_id = {s["attrib"]["id"]: s for s in parse_psxml(d / FILES["refgen"])["segments"]}
+    assert by_id["42"]["trajectories"] == {}  # holds the entry value
+    assert by_id["142"]["trajectories"]["Ipl_ref"]["points"] == [
+        (0.0, 0.0),
+        (3.0, -14.07e6),
+        (3.5, -14.07e6),
+    ]
+    # replay: 42 starts where 21 ended (no step) and ramps to ~0 (one tick of offset lost)
+    p = predict(c, {"end_of_flux": [(85.0, None)]}, t_end=91.0)
+    ip, seg = p.value, p.segment_id
+    i42 = int(np.argmax(seg == 42))
+    assert abs(ip[i42] - ip[i42 - 1]) < 1e4  # one tick at 4.69 MA/s
+    assert abs(ip[int(np.argmax(seg == 99)) - 1]) < 1e4
+    assert (
+        by_id["41"]["trajectories"]["Ipl_ref"]["code"] == "max(0.0, {Ipl_ref} - 2000.0)"
+    )
+    # replay: 41 entered from 21 at ~14.6 MA ramps at 2 MA/s to exactly 0, held until STOP
+    p = predict(
+        c, {"end_of_flux": [(85.0, None)], "z_excursion": [(86.0, None)]}, t_end=95.0
+    )
+    ip, seg = p.value, p.segment_id
+    i41, i99 = int(np.argmax(seg == 41)), int(np.argmax(seg == 99))
+    assert ip[i41] - ip[i41 + 1000] == pytest.approx(2.0e6)
+    assert ip[seg == 41].min() == 0.0 and ip[i99 - 1] == 0.0
+    i0 = int(np.argmax((seg == 41) & (ip == 0.0)))
+    assert (i0 - i41) * 1e-3 == pytest.approx(ip[i41 - 1] / 2.0e6, abs=2e-3)
+
+
+@pytest.mark.parametrize(
+    "mutate, msg",
+    [
+        (lambda eh: eh["hard"][1].update(entry_rule="Linear"), "needs entry_rule Step"),
+        (lambda eh: eh["hard"].reverse(), "must come after it"),
+        (lambda eh: eh["escalation"].pop("z_hold"), "escalation"),
+        (lambda eh: eh["escalation"].update({"z_hold": 0}), "never reachable"),
+        (lambda eh: eh["hard"][1].update(delta_id=21), "ids"),
+        (lambda eh: eh["hard"][2].update(relative=True), "exclude each other"),
+        (lambda eh: eh["hard_sudden"][-1]["from"].append("nope"), "nominal or hard"),
+        (lambda eh: eh["hard_sudden"][-1]["from"].append("STOP"), "lower escalation"),
+    ],
+)
+def test_relative_and_escalation_validation(tmp_path, mutate, msg):
+    def m(doc):
+        _test11(doc)
+        mutate(doc["exception_handling"])
+
+    with pytest.raises(ValidationError, match=msg):
+        parse_psc(cut_design(_variant(tmp_path, m), T_CUT))
+
+
+def test_levels_is_a_deprecated_alias_of_escalation(tmp_path):
+    def m(doc):
+        _test11(doc)
+        eh = doc["exception_handling"]
+        eh["levels"] = eh.pop("escalation")
+
+    esc = parse_psc(cut_design(_variant(tmp_path, m), T_CUT)).escalation
+    nominal = {"flat-top": 0, "z_hold": 1, "eof_rampdown": 2, "eof_termination": 2}
+    assert esc == nominal | {"ip_termination": 3, "STOP": 4}
+
+
+# ----------------------------------------------------------------------------- MCLS forced modes
+def _make_mcls(files, tmp_path, modes, table=None):
+    (tmp_path / "d.yaml").write_text(yaml.safe_dump({"modes": modes}))
+    args = [str(files[1]["refgen"].parent), str(tmp_path / "out")]
+    args += ["--design", str(tmp_path / "d.yaml")]
+    if table:
+        (tmp_path / "t.yaml").write_text(yaml.safe_dump({"modes": table}))
+        args += ["--mcls-table", str(tmp_path / "t.yaml")]
+    runpy.run_path(str(TOOL.parent / "make_mcls_psc_config.py"))["main"](args)
+    root = ET.parse(tmp_path / "out" / "PS.xml").getroot()
+    return {
+        s.get("name"): p.get("value")
+        for s in root.iter("SEGMENT")
+        for t in s.iter("SIGNAL_TRAJECTORY")
+        if t.get("name") == "force_control_mode"
+        for p in t.iter("POINT")
+    }
+
+
+def test_mcls_forced_in_sets_force_control_mode(files, tmp_path):
+    modes = {  # mcm = MCM number = table row - 1; the force value is the row
+        "a": {"mcm": 0, "next": [0, 1]},
+        "term": {
+            "mcm": 1,
+            "vs_kz_scaling": 1.5,
+            "forced_in": ["ip_termination", "eof_termination"],
+        },
+    }
+    table = [
+        {"Name": "a", "NextEnabledModes": [0, 1]},
+        {"Name": "term", "VSKzScaling": 1.5},
+    ]
+    got = _make_mcls(files, tmp_path, modes, table)
+    assert got == {
+        "flat-top": "0.0",
+        "eof_rampdown": "0.0",
+        "ip_termination": "2.0",
+        "eof_termination": "2.0",
+    }
+
+
+@pytest.mark.parametrize(
+    "modes,table,msg",
+    [
+        ({"m": {"mcm": -1, "forced_in": ["ip_termination"]}}, None, "integer mcm"),
+        ({"m": {"forced_in": ["ip_termination"]}}, None, "integer mcm"),
+        (
+            {"m": {"mcm": 0, "forced_in": ["s"]}, "n": {"mcm": 1, "forced_in": ["s"]}},
+            None,
+            "forced by modes",
+        ),
+        ({"m": {"mcm": 0, "forced_in": ["nope"]}}, None, "not found"),
+        (
+            {"m": {"mcm": 0, "forced_in": ["ip_termination"]}},
+            [{"Name": "x"}],
+            "is not row 1",
+        ),
+        (
+            {"m": {"mcm": 1, "forced_in": ["ip_termination"]}},
+            [{"Name": "m"}],
+            "is not row 2",
+        ),
+        (
+            {"m": {"mcm": 0, "vs_kz_scaling": 1.5, "forced_in": ["ip_termination"]}},
+            [{"Name": "m"}],
+            "VSKzScaling 1 of",
+        ),
+        (
+            {"m": {"mcm": 0, "next": [0, 1], "forced_in": ["ip_termination"]}},
+            [{"Name": "m", "NextEnabledModes": [0]}],
+            "NextEnabledModes",
+        ),
+        (
+            {"m": {"mcm": 0, "forced_in": ["ip_termination"]}},
+            [{"Name": "m", "NextEnabledModes": [0]}],
+            "NextEnabledModes",
+        ),
+    ],
+)
+def test_mcls_forced_in_validation(files, tmp_path, modes, table, msg):
+    with pytest.raises(SystemExit, match=msg):
+        _make_mcls(files, tmp_path, modes, table)

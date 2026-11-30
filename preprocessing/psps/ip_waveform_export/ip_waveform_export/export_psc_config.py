@@ -20,9 +20,11 @@ into ``<out-dir>/psc_config_<name>/``:
                             pcssp@2233365 (PSC-FWHL) ``BTreeFWHL.xml``; parser
                             ``+BT/+MODEL/parseXML.m``
 ``PS.xml``                  RefGen schedule: nominal ``Ipl_ref`` (as
-                            ``export_refgen_xml``), constant ``CSPF_curr_ref[11]``,
-                            ``Rpl_ref``, ``Zpl_ref`` in every nominal segment, and
-                            the exception segments; parser
+                            ``export_refgen_xml``), ``CSPF_curr_ref[11]`` (PCS
+                            frame), ``Rpl_ref``, ``Zpl_ref``, ``Gaps_ref[6]`` in every
+                            nominal segment (constants, or per segment the values
+                            of an inverse run given with ``coil_runs`` /
+                            ``--coil-run``), and the exception segments; parser
                             ``+REFGEN/+MODEL/parsePSXML.m``
 ==========================  =====================================================
 
@@ -36,13 +38,10 @@ order, re-evaluated every tick):
     the PSC back from a later hard segment of its own chain, and two latched
     events cannot ping-pong) -> ForceFailure(Sequence(AssignValue current -> old,
     AssignValue <hard id> -> current_segment)), as FWHL ``FwhlHrdEH3``.
-[2] ``ParSegNom`` (Parallel, mainTask 1): ``FallNomSegList`` (Precondition
-    ``{current_segment} == id`` -> RefGen ``signal='all'``
-    ``typeAddition='replace'`` with ``wd_time`` = segment duration and
-    ``wd_target`` = next id; STOP self-loop ``wd_time 5`` as add-AM, with
-    ``entryRule='Step'`` and an explicit zero trajectory of the waveform signal in
-    PS.xml, see below) in Parallel
-    with ``ParSftEHList`` (Parallel, mainTask -1): per soft overlay a
+[2] ``ParSegNom`` (Parallel, mainTask 2): ``ParSftEHList`` (Parallel, mainTask -1)
+    in Parallel with ``FallNomSegList`` (Precondition ``{current_segment} == id`` ->
+    RefGen ``signal='all'`` ``typeAddition='replace'`` with ``wd_time`` = segment
+    duration and ``wd_target`` = next id). ``ParSftEHList``: per soft overlay a
     Precondition ``{glb_ps__<event>} == 1 and <a nominal segment is active>``
     -> RefGen on one signal with ``typeAddition`` ``silence,replace`` (or another
     value accepted by ``RefGenerator.validateTransitionType``), optional recovery
@@ -51,7 +50,23 @@ order, re-evaluated every tick):
 [3] ``FallHrdEHList``: per hard segment a Precondition ``{current_segment} == id``
     -> RefGen ``signal='all'`` ``entryRule`` = the segment's ``entry_rule``
     (default ``Linear``, FWHL ``PathEHTerm1``) ``typeAddition='replace'``,
-    ``wd_target`` = STOP or another hard segment (chain, no cycle).
+    ``wd_target`` = STOP or another hard segment (chain, no cycle); last, STOP
+    (self-loop ``wd_time 5`` as add-AM, ``entryRule='Step'`` and an explicit zero
+    trajectory of the waveform signal in PS.xml, see below).
+
+No re-exposed base (2026-11-27): every watchdog target comes later in the BT than the
+path whose watchdog fires, so the reactive Fallbacks enter it in the same tick
+(``FallbackClass.m:64-97``, ``ParallelClass.m``: status of the mainTask child). This
+matters because a soft ``*,replace`` overlay pushes the nominal path down the stack
+(``SignalGenClass.m:205-214``) and a hard ``replace`` overwrites only the top
+(l.189-200), while a segment change clears only the path bookkeeping
+(``PSCSysObj.m:135-142``, ``PathHandler.m:197-201``): a path removed by its watchdog
+(``PathHandler.m:144-151``) without a same-tick replacement lets ``RefGen.execute``
+emit the path below for one tick (overlay -> hard: the hard FUNCTION starts from the
+nominal value; hard entered during an overlay -> STOP: one tick of the nominal value).
+Hence the soft list is ticked before the nominal list (an overlay watchdog leaves the
+nominal list without an active segment, so ``ParSegNom`` fails and the hard list runs)
+and STOP is the last child of the hard list.
 
 STOP reference (F_story v2, 2026-11-16): the STOP segment of PS.xml carries an
 explicit trajectory 0 of the waveform signal (``Ipl_ref``) with ``ENTRY_RULE
@@ -69,6 +84,38 @@ of the action; a Linear entry blends discrete fields such as
 needs a start value equal to the end value of the hard segment whose watchdog
 leads to it (checked), so that the step causes no jump of the waveform.
 
+Relative hard segment (``relative: true``, Test 11, 2026-11-23): the hard segment
+defines no trajectory of the waveform signal, so it holds the value at its entry
+(``SignalGenClass.m:164-170``); its subtree is a Parallel (mainTask 1, all
+children ticked, ``ParallelClass.m:72-74``) of the ``signal='all'`` action and a
+``typeAddition='silence,offset'`` action on the waveform signal that plays a
+delta segment (id ``delta_id``, default 100 + id) Delta(tau) = 0 ->
+``to_value - from_value`` (offset paths start from 0, ``SignalGenClass.m:237-240``);
+both actions have entry rule Step and the same ``wd_time`` / ``wd_target``.
+``from_value`` is the expected entry value: an entry at a lower value ends below
+``to_value`` (below 0 for a termination); the PSC has no floor.
+
+Hard segment from the entry value (``from_entry: true``, 2026-11-23): the waveform
+signal of the segment is a FUNCTION reference (``scriptGenClass.m``, evaluated every
+PSC tick on the blackboard, where ``{signal}`` is the value emitted at the previous
+tick) ``max(to_value, {signal} - step)`` (``min(..., + step)`` upwards) with
+``step = |to_value - from_value| / ramp_s x 0.001 s`` (PSC sample time): a ramp at
+the design rate from whatever value the segment is entered with, ending exactly at
+``to_value``; ``from_value`` / ``ramp_s`` only fix the rate and the watchdog
+(``ramp_s + hold_s``) for the largest expected entry. Needs entry rule Step.
+
+Escalation (``exception_handling.escalation``, name -> int, PDS design concept, not
+the PSC priority = BT branch order; ``levels`` is accepted as a deprecated alias):
+when given, an event-driven move (sudden hard event, soft overlay) to a target is
+allowed only from the nominal or hard segments of lower escalation; the Precondition
+lists them as ``{current_segment} == id`` alternatives (soft overlays never become
+``current_segment``, ``RefGenClass.m:42-46,81-89``). Without escalation the moves
+are allowed only from the nominal schedule (F_story v2). A ``hard_sudden`` entry
+may name its source segments instead (``from: [names]``, each of lower escalation).
+
+A hard segment reached by the watchdog of another hard segment must come later in
+``hard:`` (same rule, see "No re-exposed base").
+
 Only the behaviour-tree ``wd_time`` / ``wd_target`` are read by the PSC
 (``parsePSXML.m:249-250`` stores only name and id of a SEGMENT); the schedule
 carries identical values (names instead of ids) for the reader.
@@ -81,11 +128,43 @@ previous value). No SIGNAL_VALID is generated: its timers use the wall clock
 (``datetime()``), its RUNNING test is inverted and it calls an undefined
 ``PcsQuality`` (``+GLOBALMON/+BASICNodes/SignalValClass.m:98-160``, ebf3ee0).
 
+References from inverse runs (``coil_runs``, 2026-11-27):
+``write_psc_config(design, out_dir, coil_runs={segment: (run_dir, t0)})`` (CLI
+``--coil-run SEGMENT=RUN_DIR[@T0]``, same syntax as the psps-dto exporter; reader
+``run_signals`` = ``export_psps_dto.circuit_currents`` plus the run's current
+centre and controlled gaps) replaces the constant trajectories of a nominal
+segment, or adds them to a hard segment (which otherwise holds the entry
+value), by the run's values at its slice times inside [t0, t0 + duration] (t0 =
+run time of the segment start, default the design start of a nominal segment;
+duration = segment length or ``wd_time``): ``CSPF_curr_ref`` = the 11 circuit
+currents (CS3U, CS2U, CS1, CS2L, CS3L, PF1..PF6, PCS frame) and, when the design
+declares them, ``Rpl_ref`` / ``Zpl_ref`` = ``global_quantities.current_centre``
+r / z (the position the glue measures, ``muscle_nice2control.m``) and
+``Gaps_ref`` = the ``PSPS_GAP_SLOTS`` gaps of ``boundary.gap`` (the gaps
+``shapeIp_CCS`` controls, written by the diagnostics actor; a gap not found in a
+slice is interpolated from its found slices, warning). Written segment-relative
+as POINTs, vectors as ``[v1, ..., vn]`` (``parsePSXML.m`` ``extractTraj`` splits
+on ','; ``trajGenClass.m:173-180`` interpolates elementwise), ENTRY_RULE Step
+(the BT action's entry rule governs a ``signal='all'`` action anyway). Nothing
+is extrapolated: a run ending inside the segment leaves its last slice value
+held (warning). Segments without a run keep today's behaviour (nominal: the
+constant; hard: hold). The interface initial value of a scalar reference is its
+constant, so that a monitoring script reading the reference (``events.<e>.reference:
+Zpl_ref`` -> ``abs({z_meas.value} - {Zpl_ref})``, the RefGen output of the previous
+tick: ``PSCClass.m:90-114`` runs the global monitoring before the RefGen) sees it
+at the first tick (``BBoard.m:104`` ``str2double`` of the ``value`` attribute).
+
 SIGNS AND UNITS: every value in ``events:``, ``exception_handling:`` and
 ``psc.references`` is in the frame of the PSC signal it applies to: Ip values in
 the positive PCS frame (= -Ip_IMAS, the value the Session Leader edits, D11),
-independent of ``globals.convention``; coil currents in the frame the fork glue
-passes to the wrapper (pf_active per-turn current, IMAS sign); SI units.
+independent of ``globals.convention``; coil currents
+(``psc.references.CSPF_curr_ref``) in the IMAS sign of ``pf_active`` (per-turn
+current, as the psps-dto exporter reads them); the converter writes them, like
+the run currents, in the PCS frame of the wrapper (``IMAS_TO_PCS_CURRENT_SIGN`` =
+``ip_sign`` x IMAS = -IMAS for 105073:
+``muscle_controller_NICE_IMAS_iter_init.m:147-150``,
+``controller_input_preprocess.m:19-20``); until 2026-11-27 the constant was
+written with the IMAS sign (PSC output not wired then); SI units.
 """
 
 from __future__ import annotations
@@ -96,12 +175,16 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
+
 from .cut import cut_note
 from .export_refgen_eh_example import camel
 from .export_refgen_xml import IMAS_TO_PCS_IP_SIGN, build_tree, fmt_attr, fmt_float
 from .model import MAX_SEGMENT_ID, STOP_NAME, PulseDesign, ValidationError
+from .predict_psc_waveform import DT_PSC
 
 PROPOSAL = "PROPOSAL (PSC-3)"
+COIL_REF = "CSPF_curr_ref"
 XSI_NS = "http://www.w3.org/2001/XMLSchema-instance"
 #: Namespaces of TC01 PSCGlobalMonConfig.xml (copied verbatim).
 GLOBMON_NS = "http://www.ipp.mpg.de/2004/Schema/Exceptions_Desc"
@@ -204,6 +287,7 @@ class Event:
 class SuddenHard:
     event: str
     target: str
+    from_segments: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -230,10 +314,23 @@ class HardSegment:
     hold_s: float
     wd_target: str = STOP_NAME
     entry_rule: str = "Linear"
+    relative: bool = False
+    delta_id: int | None = None
+    from_entry: bool = False
 
     @property
     def wd_time(self) -> float:
         return self.ramp_s + self.hold_s
+
+    @property
+    def points(self) -> list[tuple[float, float]]:
+        a, b = (
+            (0.0, self.to_value - self.from_value)
+            if self.relative
+            else (self.from_value, self.to_value)
+        )
+        pts = [(0.0, a), (self.ramp_s, b)]
+        return [*pts, (self.wd_time, b)] if self.hold_s > 0 else pts
 
 
 @dataclass(frozen=True)
@@ -245,6 +342,7 @@ class PscSpec:
     sudden: tuple[SuddenHard, ...]
     soft: tuple[SoftOverlay, ...]
     hard: tuple[HardSegment, ...]
+    escalation: dict[str, int] | None
     run_plasma_ip_min: float
     pulse_done_after_s: float
 
@@ -400,6 +498,11 @@ def parse_psc(design: PulseDesign) -> PscSpec:
                     hold_s=_num(h.get("hold_s", 0.0), f"{h['name']}: hold_s", p),
                     wd_target=str(h.get("wd_target", STOP_NAME)),
                     entry_rule=str(h.get("entry_rule", "Linear")),
+                    relative=bool(h.get("relative", False)),
+                    delta_id=int(h.get("delta_id", 100 + int(h["id"])))
+                    if h.get("relative")
+                    else None,
+                    from_entry=bool(h.get("from_entry", False)),
                 )
             )
         except (KeyError, TypeError) as err:
@@ -408,7 +511,13 @@ def parse_psc(design: PulseDesign) -> PscSpec:
     sudden = []
     for s in eh.get("hard_sudden") or []:
         try:
-            sudden.append(SuddenHard(event=str(s["event"]), target=str(s["target"])))
+            sudden.append(
+                SuddenHard(
+                    event=str(s["event"]),
+                    target=str(s["target"]),
+                    from_segments=tuple(map(str, s["from"])) if "from" in s else None,
+                )
+            )
         except (KeyError, TypeError) as err:
             p.append(f"exception_handling.hard_sudden: malformed entry ({err!r})")
     soft = []
@@ -444,7 +553,9 @@ def parse_psc(design: PulseDesign) -> PscSpec:
             p.append(f"exception_handling.soft: malformed entry ({err!r})")
 
     nominal_ids = {s.id for s in design.segments}
-    eh_ids = [x.id for x in (*soft, *hard)]
+    eh_ids = [x.id for x in (*soft, *hard)] + [
+        h.delta_id for h in hard if h.delta_id is not None
+    ]
     if len(set(eh_ids)) != len(eh_ids) or nominal_ids & set(eh_ids):
         p.append(
             f"exception_handling: ids {eh_ids} must be unique and differ from the nominal ids"
@@ -459,6 +570,13 @@ def parse_psc(design: PulseDesign) -> PscSpec:
             p.append(f"hard_sudden: event {s.event!r} not defined in 'events:'")
         if s.target not in hard_names:
             p.append(f"hard_sudden: target {s.target!r} must name a 'hard' segment")
+        bad = (
+            set(s.from_segments or ()) - {x.name for x in design.segments} - hard_names
+        )
+        if bad:
+            p.append(
+                f"hard_sudden: from {sorted(bad)} must name nominal or hard segments"
+            )
     for s in soft:
         if s.event not in ev_names:
             p.append(f"{s.name}: event {s.event!r} not defined in 'events:'")
@@ -485,6 +603,15 @@ def parse_psc(design: PulseDesign) -> PscSpec:
             p.append(f"{h.name}: need ramp_s > 0 and hold_s >= 0")
         if h.entry_rule not in ("Step", "Linear"):
             p.append(f"{h.name}: entry_rule must be Step or Linear")
+        if (h.relative or h.from_entry) and h.entry_rule != "Step":
+            p.append(f"{h.name}: a relative hard segment needs entry_rule Step")
+        if h.relative and h.from_entry:
+            p.append(f"{h.name}: relative and from_entry exclude each other")
+        nxt_i = [i for i, g in enumerate(hard) if g.name == h.wd_target]
+        if nxt_i and nxt_i[0] < hard.index(h):
+            p.append(
+                f"{h.name}: its watchdog target {h.wd_target!r} must come after it in 'hard:'"
+            )
         if h.wd_target not in hard_names | {STOP_NAME} or h.wd_target == h.name:
             p.append(
                 f"{h.name}: wd_target {h.wd_target!r} must be {STOP_NAME!r} or another hard segment"
@@ -501,6 +628,7 @@ def parse_psc(design: PulseDesign) -> PscSpec:
         if (
             nxt is not None
             and nxt.entry_rule == "Step"
+            and not (nxt.relative or nxt.from_entry)
             and not math.isclose(nxt.from_value, h.to_value, rel_tol=0, abs_tol=1e-6)
         ):
             p.append(
@@ -511,6 +639,27 @@ def parse_psc(design: PulseDesign) -> PscSpec:
         p.append(
             "exception_handling: at least one 'hard' segment (termination) expected"
         )
+    esc = eh.get("escalation", eh.get("levels"))  # "levels": deprecated alias
+    if esc is not None:
+        esc = {str(k): int(v) for k, v in esc.items()}
+        missing = set(names) - set(esc)
+        if missing or set(esc) - set(names):
+            p.append(
+                f"exception_handling.escalation: give exactly the segment names {sorted(names)}"
+            )
+        cands = [s.name for s in design.segments] + [h.name for h in hard]
+        for x in (*soft, *(by_hard[s.target] for s in sudden if s.target in by_hard)):
+            if not missing and not any(esc[n] < esc[x.name] for n in cands):
+                p.append(
+                    f"{x.name}: no segment has a lower escalation, never reachable"
+                )
+        for s in sudden:
+            if not missing and any(
+                esc.get(n, 0) >= esc.get(s.target, 0) for n in s.from_segments or ()
+            ):
+                p.append(
+                    f"hard_sudden {s.event}: 'from' needs a lower escalation than {s.target}"
+                )
     if p:
         raise ValidationError(p)
     timed = design.timed_segments
@@ -523,6 +672,7 @@ def parse_psc(design: PulseDesign) -> PscSpec:
         sudden=tuple(sudden),
         soft=tuple(soft),
         hard=tuple(hard),
+        escalation=esc,
         run_plasma_ip_min=float(psc.get("run_plasma_ip_min", 1.0e5)),
         pulse_done_after_s=float(psc.get("pulse_done_after_s", t_end)),
     )
@@ -563,14 +713,14 @@ def build_interface(design: PulseDesign, spec: PscSpec) -> ET.Element:
         "0",
         "Reference for plasma current (PCS frame)",
     )
-    for r in spec.refs:
+    for r in spec.refs:  # initial value: the constant (scalars only, BBoard.m:104-140)
         usage(
             f"o:{r.name}",
             "Output",
             f"psc_ref__{r.name}",
             "double",
             r.dimension,
-            "0",
+            fmt_float(r.value[0]) if r.dimension == 1 else "0",
             r.description,
         )
     first_id = design.segments[0].id
@@ -658,6 +808,9 @@ def _trajectory(parent: ET.Element, signal: str, points, rules) -> None:
     for tag, rule in rules:
         ET.SubElement(traj, tag, {"is": rule})
     ref = ET.SubElement(traj, "REFERENCE")
+    if isinstance(points, str):  # FUNCTION reference (scriptGenClass.m)
+        ET.SubElement(ref, "FUNCTION", {"code": points})
+        return
     for t, v in points:
         ET.SubElement(
             ref,
@@ -670,7 +823,128 @@ def _vec(values) -> str:
     return "[" + ", ".join(fmt_float(v) for v in values) + "]"
 
 
-def build_schedule(design: PulseDesign, spec: PscSpec) -> ET.ElementTree[ET.Element]:
+def _comment(text: str):  # "--" is not allowed in an XML comment
+    return ET.Comment(text.replace("--", "- -"))
+
+
+#: run signals a --coil-run can feed besides CSPF_curr_ref (reader key = reference name)
+RUN_REFS = ("Rpl_ref", "Zpl_ref", "Gaps_ref")
+
+
+def fill_unset(t: np.ndarray, g: np.ndarray, what: str) -> np.ndarray:
+    """Columns of g (n x m) with the unset IDS values (-9e40, NaN) interpolated from
+    the set ones of the same column (ends held); a column with no set value raises."""
+    g = np.array(g, float)
+    unset = ~np.isfinite(g) | (g < -1e30)
+    for j in np.flatnonzero(unset.any(axis=0)):
+        ok = ~unset[:, j]
+        if not ok.any():
+            raise ValueError(f"{what} {j + 1}: no slice with a value")
+        g[:, j] = np.interp(t, t[ok], g[ok, j])
+        warnings.warn(
+            f"{what} {j + 1}: {int((~ok).sum())} slice(s) without a value, "
+            f"interpolated from the others (first at {t[~ok][0]:g} s)",
+            stacklevel=2,
+        )
+    return g
+
+
+def run_signals(run_dir) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    """``circuit_currents`` of the run plus ``Rpl_ref`` / ``Zpl_ref`` (current centre r / z)
+    and ``Gaps_ref`` (n x 6, the PSPS_GAP_SLOTS gaps, unset values filled) of its
+    out_nice equilibrium (NICE-rejected slices dropped). Needs imas-python."""
+    import imas
+
+    from .export_psps_dto import PSPS_GAP_SLOTS, circuit_currents
+
+    t, out = circuit_currents(run_dir)
+    with imas.DBEntry(f"imas:hdf5?path={Path(run_dir) / 'out_nice'}", "r") as e:
+        eq = e.get("equilibrium", autoconvert=False, lazy=True)
+        flag = np.asarray(eq.code.output_flag)
+        ok = flag >= 0 if flag.size else np.ones(len(eq.time_slice), bool)
+        if not np.allclose(np.asarray(eq.time, float)[ok], t):
+            raise ValueError(f"run {run_dir}: equilibrium and pf_active times differ")
+        slices = [ts for ts, k in zip(eq.time_slice, ok, strict=True) if k]
+        cc = [ts.global_quantities.current_centre for ts in slices]
+        out["Rpl_ref"] = np.array([c.r for c in cc], float)
+        out["Zpl_ref"] = np.array([c.z for c in cc], float)
+        gaps = [[ts.boundary.gap[k - 1].value for k in PSPS_GAP_SLOTS] for ts in slices]
+    out["Gaps_ref"] = fill_unset(t, np.array(gaps, float), f"run {run_dir}: gap slot")
+    return t, out
+
+
+def coil_trajectories(
+    design: PulseDesign, spec: PscSpec, runs: dict, read=None
+) -> dict[str, tuple[dict[str, list], str]]:
+    """Per segment of ``runs`` the POINTs of every reference the run gives (segment-
+    relative time; CSPF_curr_ref = the 11 circuit currents in the PCS frame =
+    IMAS_TO_PCS_CURRENT_SIGN x IMAS, COILS order; the RUN_REFS the design declares, as
+    read) inside [t0, t0 + duration]; nothing extrapolated.
+
+    ``runs``: segment name -> (run dir, run time of the segment start, None = the
+    design start of a nominal segment); provenance string per segment.
+    """
+    from .export_psps_dto import COILS, IMAS_TO_PCS_CURRENT_SIGN, TOL
+    from .export_psps_dto import cut as cut_xy
+
+    if not any(r.name == COIL_REF and r.dimension == 11 for r in spec.refs):
+        raise ValidationError([f"coil runs need the reference {COIL_REF}[11]"])
+    read = read or run_signals
+    nominal = {s.name: s for s in design.timed_segments}
+    hard = {h.name: h for h in spec.hard}
+    dims = {r.name: r.dimension for r in spec.refs}
+    out = {}
+    for name, (run, t0) in runs.items():
+        if name in nominal:
+            seg = nominal[name]
+            dur, t0 = seg.duration, seg.start if t0 is None else float(t0)
+        elif name in hard:
+            if t0 is None:
+                raise ValidationError([f"coil run {name}: a hard segment needs @T0"])
+            dur, t0 = hard[name].wd_time, float(t0)
+        else:
+            raise ValidationError([f"coil run {name}: not a nominal or hard segment"])
+        t, sig = read(run)
+        series = {
+            COIL_REF: IMAS_TO_PCS_CURRENT_SIGN * np.array([sig[n] for n in COILS]).T
+        }
+        series |= {
+            r: np.asarray(sig[r], float) for r in RUN_REFS if r in sig and r in dims
+        }
+        trajs = {}
+        for ref, y in series.items():
+            y = y.reshape(len(t), -1)
+            if y.shape[1] != dims[ref]:
+                raise ValidationError(
+                    [
+                        f"coil run {name}: {ref} has {y.shape[1]} columns, declared {dims[ref]}"
+                    ]
+                )
+            cols = [cut_xy(t, y[:, j], t0, t0 + dur) for j in range(y.shape[1])]
+            x = cols[0][0]
+            if not x or x[0] > TOL:
+                raise ValueError(
+                    f"run {run} does not cover the start of segment {name}"
+                )
+            vals = np.array([c[1] for c in cols]).T
+            trajs[ref] = [
+                (xi, _vec(row) if dims[ref] > 1 else row[0])
+                for xi, row in zip(x, vals, strict=True)
+            ]
+        if x[-1] < dur - TOL:
+            warnings.warn(
+                f"{name}: run {run} covers {x[-1]:g} of {dur:g} s", stacklevel=2
+            )
+        out[name] = (trajs, f"{run} at run time {t0:g} s, {x[-1]:g} of {dur:g} s")
+    return out
+
+
+def build_schedule(
+    design: PulseDesign, spec: PscSpec, coil=None
+) -> ET.ElementTree[ET.Element]:
+    from .export_psps_dto import IMAS_TO_PCS_CURRENT_SIGN
+
+    coil = coil or {}
     tree = build_tree(design)
     root = tree.getroot()
     root.set(
@@ -681,7 +955,16 @@ def build_schedule(design: PulseDesign, spec: PscSpec) -> ET.ElementTree[ET.Elem
     assert outputs is not None  # written by build_tree
     for r in spec.refs:
         dflt = "0" if r.dimension == 1 else "(" + ",".join(["0"] * r.dimension) + ")"
-        outputs.append(ET.Comment(f" {r.name}: constant, source: {r.source} "))
+        if r.name == COIL_REF:
+            note = (
+                f"constant {IMAS_TO_PCS_CURRENT_SIGN:+d} x the IMAS-sign value (PCS frame), "
+                f"source: {r.source}"
+            )
+        else:
+            note = f"constant, source: {r.source}"
+        if segs_run := [s for s, (tr, _) in coil.items() if r.name in tr]:
+            note += f"; trajectories of inverse runs in {', '.join(segs_run)}"
+        outputs.append(_comment(f" {r.name}: {note} "))
         ET.SubElement(
             outputs,
             "SIGNAL",
@@ -703,7 +986,7 @@ def build_schedule(design: PulseDesign, spec: PscSpec) -> ET.ElementTree[ET.Elem
         if seg.is_stop:
             segs.insert(
                 list(segs).index(seg_el),
-                ET.Comment(
+                _comment(
                     f" {PROPOSAL} STOP: explicit {sig} = 0 with a Step entry (F_story v2), so that the "
                     "STOP path never holds a re-exposed base value; other outputs hold their last value "
                 ),
@@ -718,8 +1001,27 @@ def build_schedule(design: PulseDesign, spec: PscSpec) -> ET.ElementTree[ET.Elem
         trajs = seg_el.find("SIGNAL_TRAJECTORIES")
         assert trajs is not None  # every timed segment has one (build_tree)
         for r in spec.refs:
-            v = fmt_float(r.value[0]) if r.dimension == 1 else _vec(r.value)
+            if seg.name in coil and r.name in coil[seg.name][0]:
+                _trajectory(trajs, r.name, coil[seg.name][0][r.name], NOMINAL_RULES)
+                continue
+            val = (
+                IMAS_TO_PCS_CURRENT_SIGN * np.asarray(r.value)
+                if r.name == COIL_REF
+                else r.value
+            )
+            v = fmt_float(val[0]) if r.dimension == 1 else _vec(val)
             _trajectory(trajs, r.name, [(0.0, v), (seg.duration, v)], NOMINAL_RULES)
+
+    def coil_note(h: HardSegment) -> str:
+        if h.name not in coil:
+            return ""
+        return f"; {', '.join(coil[h.name][0])} from {coil[h.name][1]}"
+
+    def run_trajectories(el: ET.Element, h: HardSegment) -> None:
+        for r in spec.refs:
+            if h.name in coil and r.name in coil[h.name][0]:
+                _trajectory(el, r.name, coil[h.name][0][r.name], NOMINAL_RULES)
+
     for s in spec.soft:
         what = (
             "HOLD: no trajectory for the signal in this segment -> the last value is held "
@@ -728,7 +1030,7 @@ def build_schedule(design: PulseDesign, spec: PscSpec) -> ET.ElementTree[ET.Elem
             else f"{s.signal} trajectory, PCS frame"
         )
         segs.append(
-            ET.Comment(
+            _comment(
                 f" {PROPOSAL} SOFT overlay on {s.signal} for event {s.event}, typeAddition '{s.type_addition}'; {what} "
             )
         )
@@ -747,10 +1049,62 @@ def build_schedule(design: PulseDesign, spec: PscSpec) -> ET.ElementTree[ET.Elem
                 ET.SubElement(el, "SIGNAL_TRAJECTORIES"), s.signal, s.points, EH_RULES
             )
     for h in spec.hard:
+        if h.relative:
+            segs.append(
+                _comment(
+                    f" {PROPOSAL} RELATIVE HARD exception {h.name}: no {sig} trajectory, the value at the entry is "
+                    f"held (SignalGenClass.m:164-170); segment {h.delta_id} is the offset added on top "
+                    f"(BT typeAddition 'silence,offset'): {h.to_value - h.from_value:g} (PCS frame) over "
+                    f"{h.ramp_s:g} s, held {h.hold_s:g} s, then {h.wd_target}; designed for an entry at "
+                    f"{h.from_value:g}, a lower entry ends below {h.to_value:g} (no floor in the PSC)"
+                    f"{coil_note(h)} "
+                )
+            )
+            el = ET.SubElement(
+                segs,
+                "SEGMENT",
+                {
+                    "name": h.name,
+                    "id": str(h.id),
+                    "wd_time": fmt_attr(h.wd_time),
+                    "wd_target": h.wd_target,
+                },
+            )
+            if h.name in coil:
+                run_trajectories(ET.SubElement(el, "SIGNAL_TRAJECTORIES"), h)
+            el = ET.SubElement(
+                segs,
+                "SEGMENT",
+                {
+                    "name": f"{h.name}_offset",
+                    "id": str(h.delta_id),
+                    "wd_time": fmt_attr(h.wd_time),
+                    "wd_target": h.wd_target,
+                },
+            )
+            _trajectory(
+                ET.SubElement(el, "SIGNAL_TRAJECTORIES"), sig, h.points, EH_RULES
+            )
+            continue
+        if h.from_entry:
+            step = round(abs(h.to_value - h.from_value) / h.ramp_s * DT_PSC, 9)
+            fn, op = ("max", "-") if h.to_value < h.from_value else ("min", "+")
+            ref = f"{fn}({fmt_float(h.to_value)}, {{{sig}}} {op} {step!r})"
+            note = (
+                f"{sig} = {ref} every PSC tick of {DT_PSC:g} s (FUNCTION, scriptGenClass.m; {{{sig}}} = value "
+                f"of the previous tick): {step / DT_PSC:g} /s from the entry value to {h.to_value:g}, held "
+                f"until the watchdog {h.wd_time:g} s (sized for an entry at {h.from_value:g}), then {h.wd_target}"
+            )
+        else:
+            ref = h.points
+            note = (
+                f"{sig} {h.from_value:g} -> {h.to_value:g} (PCS frame) over "
+                f"{h.ramp_s:g} s, held {h.hold_s:g} s, then {h.wd_target}"
+            )
         segs.append(
-            ET.Comment(
-                f" {PROPOSAL} HARD exception {h.name}: {sig} {h.from_value:g} -> {h.to_value:g} (PCS frame) over "
-                f"{h.ramp_s:g} s, held {h.hold_s:g} s, then {h.wd_target}; other outputs hold their last value; "
+            _comment(
+                f" {PROPOSAL} HARD exception {h.name}: {note}; other outputs hold their last value"
+                f"{coil_note(h)}; "
                 + (
                     "BT entry rule Step: every signal of the segment steps to its trajectory (no blend) "
                     if h.entry_rule == "Step"
@@ -768,10 +1122,9 @@ def build_schedule(design: PulseDesign, spec: PscSpec) -> ET.ElementTree[ET.Elem
                 "wd_target": h.wd_target,
             },
         )
-        pts = [(0.0, h.from_value), (h.ramp_s, h.to_value)]
-        if h.hold_s > 0:
-            pts.append((h.wd_time, h.to_value))
-        _trajectory(ET.SubElement(el, "SIGNAL_TRAJECTORIES"), sig, pts, EH_RULES)
+        trajs = ET.SubElement(el, "SIGNAL_TRAJECTORIES")
+        _trajectory(trajs, sig, ref, EH_RULES)
+        run_trajectories(trajs, h)
     ET.indent(root, space="  ")
     return tree
 
@@ -799,22 +1152,56 @@ def _action(
     return ET.SubElement(parent, "Action", attrs)
 
 
+def event_moves(
+    design: PulseDesign, spec: PscSpec
+) -> list[tuple[str, str, str, tuple[str, ...]]]:
+    """(event, kind, target, source segments) per event Precondition of the BT, in BT order.
+
+    kind "sudden" ([1] hard_sudden) or "soft_overlay" ([2] soft); the sources are the
+    ``from`` list, else the segments of lower escalation, else the nominal schedule.
+    """
+    names = [s.name for s in design.segments] + [h.name for h in spec.hard]
+
+    def sources(target: str, only: tuple[str, ...] | None = None) -> tuple[str, ...]:
+        if only is not None:
+            return only
+        if spec.escalation is None:
+            return tuple(s.name for s in design.timed_segments)
+        return tuple(n for n in names if spec.escalation[n] < spec.escalation[target])
+
+    return [
+        (s.event, "sudden", s.target, sources(s.target, s.from_segments))
+        for s in spec.sudden
+    ] + [(s.event, "soft_overlay", s.name, sources(s.name)) for s in spec.soft]
+
+
 def build_btree(design: PulseDesign, spec: PscSpec) -> ET.Element:
     ids = {s.name: s.id for s in design.segments} | {h.name: h.id for h in spec.hard}
     ev = {e.name: e for e in spec.events}
     stop_id = design.stop_id
     timed_nominal = design.timed_segments
-    nominal_active = " or ".join(
-        f"{{current_segment}} == {s.id}" for s in timed_nominal
-    )
+    conds = [
+        f"{{{ev[e].output}}} == 1 and ("
+        + " or ".join(f"{{current_segment}} == {ids[n]}" for n in frm)
+        + ")"
+        for e, _, _, frm in event_moves(design, spec)
+    ]
 
     root = ET.Element("root", {"main_tree_to_execute": "BehaviorTree"})
     for line in (
         f"{PROPOSAL}: generated by ip_waveform_export from {design.name}",
         "modelled on pcs@bb29ad6 BTreeNominalWaveforms.xml + pcssp@2233365 BTreeFWHL.xml",
-        "[1] sudden hard EH  [2] nominal segments || soft-EH overlays  [3] hard-EH list",
+        "[1] sudden hard EH  [2] soft-EH overlays || nominal segments  [3] hard-EH list, then STOP",
         "only these wd_time / wd_target are read by the PSC (parsePSXML.m:249-250)",
         *([cut_note(design)] if design.cut_at is not None else []),
+        *(
+            [
+                "escalation (an event moves only to a higher escalation): "
+                + ", ".join(f"{n}={v}" for n, v in spec.escalation.items())
+            ]
+            if spec.escalation
+            else []
+        ),
     ):
         root.append(ET.Comment(f" {line} ".replace("--", "- -")))
     main = ET.SubElement(root, "BehaviorTree", {"ID": "BehaviorTree"})
@@ -823,10 +1210,8 @@ def build_btree(design: PulseDesign, spec: PscSpec) -> ET.Element:
     sudden = ET.SubElement(
         top, "Fallback", {"name": "FallHrdEHListSudden", "Reactive": "1"}
     )
-    for s in spec.sudden:
+    for s, cond in zip(spec.sudden, conds, strict=False):
         tid = ids[s.target]
-        # only from the nominal schedule (excludes the target, every hard segment and STOP)
-        cond = f"{{{ev[s.event].output}}} == 1 and ({nominal_active})"
         assert tid not in {t.id for t in timed_nominal} and stop_id not in {
             t.id for t in timed_nominal
         }
@@ -857,40 +1242,31 @@ def build_btree(design: PulseDesign, spec: PscSpec) -> ET.Element:
         )
 
     par = ET.SubElement(
-        top, "Parallel", {"name": "ParSegNom", "threshold": "1", "mainTask": "1"}
+        top, "Parallel", {"name": "ParSegNom", "threshold": "1", "mainTask": "2"}
     )
-    nom = ET.SubElement(par, "Fallback", {"name": "FallNomSegList", "Reactive": "1"})
-    for s in design.segments:
-        pre = ET.SubElement(
-            nom,
-            "Precondition",
-            {
-                "name": f"Precond{camel(s.name)}",
-                "condition": f"{{current_segment}} == {s.id}",
-            },
-        )
-        ET.SubElement(pre, "SubTree", {"ID": f"SubTreeSeg{camel(s.name)}"})
     sft = ET.SubElement(
         par, "Parallel", {"name": "ParSftEHList", "threshold": "1", "mainTask": "-1"}
     )
-    for s in spec.soft:
-        cond = f"{{{ev[s.event].output}}} == 1 and ({nominal_active})"
+    for s, cond in zip(spec.soft, conds[len(spec.sudden) :], strict=True):
         pre = ET.SubElement(
             sft, "Precondition", {"name": f"{camel(s.name)}SftEH", "condition": cond}
         )
         ET.SubElement(pre, "SubTree", {"ID": f"SubTree{camel(s.name)}"})
-
+    nom = ET.SubElement(par, "Fallback", {"name": "FallNomSegList", "Reactive": "1"})
     hrd = ET.SubElement(top, "Fallback", {"name": "FallHrdEHList", "Reactive": "1"})
-    for h in spec.hard:
-        pre = ET.SubElement(
-            hrd,
-            "Precondition",
-            {
-                "name": f"{camel(h.name)}HrdEH",
-                "condition": f"{{current_segment}} == {h.id}",
-            },
+
+    def precond(parent, name, seg_id, tree):
+        cond = {"name": name, "condition": f"{{current_segment}} == {seg_id}"}
+        ET.SubElement(
+            ET.SubElement(parent, "Precondition", cond), "SubTree", {"ID": tree}
         )
-        ET.SubElement(pre, "SubTree", {"ID": f"SubTree{camel(h.name)}"})
+
+    for s in timed_nominal:
+        precond(nom, f"Precond{camel(s.name)}", s.id, f"SubTreeSeg{camel(s.name)}")
+    for h in spec.hard:
+        precond(hrd, f"{camel(h.name)}HrdEH", h.id, f"SubTree{camel(h.name)}")
+    stop = next(s for s in design.segments if s.is_stop)
+    precond(hrd, f"Precond{camel(stop.name)}", stop.id, f"SubTreeSeg{camel(stop.name)}")
 
     subtree_ids = []
     timed = design.timed_segments
@@ -940,6 +1316,12 @@ def build_btree(design: PulseDesign, spec: PscSpec) -> ET.Element:
         sid = f"SubTree{camel(h.name)}"
         subtree_ids.append(sid)
         bt = ET.SubElement(root, "BehaviorTree", {"ID": sid, "segmentID": str(h.id)})
+        if h.relative:  # both actions ticked every tick, same watchdog
+            bt = ET.SubElement(
+                bt,
+                "Parallel",
+                {"name": f"Par{camel(h.name)}", "threshold": "1", "mainTask": "1"},
+            )
         _action(
             bt,
             f"Path{camel(h.name)}",
@@ -950,6 +1332,17 @@ def build_btree(design: PulseDesign, spec: PscSpec) -> ET.Element:
             ids[h.wd_target],
             entry=h.entry_rule,
         )
+        if h.relative:
+            _action(
+                bt,
+                f"Path{camel(h.name)}Offset",
+                design.waveform.signal_name,
+                h.delta_id,
+                "silence,offset",
+                h.wd_time,
+                ids[h.wd_target],
+                entry="Step",
+            )
 
     model = ET.SubElement(root, "TreeNodesModel")
     assign = ET.SubElement(model, "Action", {"ID": "AssignValue"})
@@ -970,9 +1363,12 @@ FILES = {
 }
 
 
-def write_psc_config(design: PulseDesign, out_dir: str | Path) -> Path:
+def write_psc_config(
+    design: PulseDesign, out_dir: str | Path, coil_runs: dict | None = None, read=None
+) -> Path:
     """Write the four PSC configuration files into ``<out_dir>/psc_config_<name>/``."""
     spec = parse_psc(design)
+    coil = coil_trajectories(design, spec, coil_runs, read) if coil_runs else {}
     d = Path(out_dir) / f"psc_config_{design.name}"
     d.mkdir(parents=True, exist_ok=True)
     for key, el in (
@@ -982,7 +1378,7 @@ def write_psc_config(design: PulseDesign, out_dir: str | Path) -> Path:
         data = ET.tostring(el, encoding="UTF-8", xml_declaration=True)
         (d / FILES[key]).write_bytes(data + b"\n")
     data = ET.tostring(
-        build_schedule(design, spec).getroot(),
+        build_schedule(design, spec, coil).getroot(),
         encoding="ISO-8859-1",
         xml_declaration=True,
     )
@@ -995,13 +1391,18 @@ def write_psc_config(design: PulseDesign, out_dir: str | Path) -> Path:
 
 
 __all__ = [
+    "COIL_REF",
     "FILES",
     "IMAS_TO_PCS_IP_SIGN",
+    "RUN_REFS",
     "PscSpec",
     "build_btree",
     "build_globmon",
     "build_interface",
     "build_schedule",
+    "coil_trajectories",
+    "fill_unset",
     "parse_psc",
+    "run_signals",
     "write_psc_config",
 ]

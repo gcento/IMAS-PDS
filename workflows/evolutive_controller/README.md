@@ -72,9 +72,8 @@ after 131.46 s (plasma lost by an upward VDE in the reference run) are not physi
 Options: `VARIANT=ip_story_mockup` (the only one); `SHORT_WINDOW=1` = smoke check on 115.817598 -> 116.02 s (window
 written into the case folder `cases/evolutive_controller_105073_ip_story_mockup_smoke`); `DRY_RUN=1` builds the case
 folder and prints the expanded overrides without running; `RUN_TIMEOUT` (s, default 10800, 5100 with `SHORT_WINDOW=1`).
-The case needs the model `controllers/CCS/pcssp_controller_and_ps_mcls.slx` (built by
-`controllers/CCS/mcls/model_build/build_mcls_controller.sh`) and the PCS framework with the PSC in
-`local_installs/pcs-with-pcssp-nightly` (`pds_setup.sh` with `INSTALL_PCSSP_NIGHTLY=true`). From the repository root:
+The case runs the model `controllers/CCS/pcssp_controller_and_ps.slx` with the choice `MCLS_on` of its Variant Subsystem
+`MCLS` (`mcls_enabled = 1`) and needs the PCS framework with the PSC in `local_installs/pcs-with-pcssp-nightly` (`pds_setup.sh` with `INSTALL_PCSSP_NIGHTLY=true`). From the repository root:
 
 ```bash
 mkdir -p cases/runs/psc_logs

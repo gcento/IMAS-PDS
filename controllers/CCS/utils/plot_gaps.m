@@ -4,8 +4,8 @@
 % Each gap is drawn from its point on the wall to the separatrix. No IMAS needed: run  plot_gaps
 
 %% parameters
-gaps_controller = [3 8 15 21 25 48];       % nonzero columns of Proj in Gains_GapControl
-gaps_document   = [21 25 15 12 10 3];      % cg1 ... cg6 of the IDM document, in this order
+gaps_controller = [];       % nonzero columns of Proj in Gains_GapControl
+gaps_document   = [];      % cg1 ... cg6 of the IDM document, in this order
 show_all        = true;                    % the other CREATE gap lines too, in light grey
 case_name       = 'evolutive_controller_105073';   % only for the first wall (preprocess/in/wall.h5)
 

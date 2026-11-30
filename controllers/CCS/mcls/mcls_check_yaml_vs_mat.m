@@ -8,8 +8,10 @@ function ok = mcls_check_yaml_vs_mat(table_yaml, old_mat, defaults_yaml)
 % old .mat (variables MCMode, StartingMode, NAlarms, NEnablingConditions, MCModeNames, AlarmNames,
 % EnablingConditionNames, MCModeUser, as written by the former setup scripts), then compares field by field with
 % isequaln plus class and size, and the MCMode field order. Prints every difference (the first one marked FIRST) and
-% stops with an error if there is any. Needs the controller's pyenv (pyyaml), e.g. from the build environment of
-% controllers/CCS/mcls/model_build/build_mcls_controller.sh.
+% stops with an error if there is any. Needs the controller's pyenv (pyyaml), e.g. the controller actor's
+% $EBROOTPCS/muscle3_venv/bin/python (module PCS/2026.08-pds, workflows/lib/local_programs.ymmsl). Since 2026-11-27 the YAML gives StartingMode and
+% NextEnabledModes in MCM numbers (row - 1, mcls_load_table.m adds 1): a .mat of the former scripts (row indices)
+% matches only a YAML written in that numbering.
 %
 % Example (from the repository root; the old .mat file is an untracked study file):
 %   addpath controllers/CCS/mcls

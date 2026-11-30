@@ -19,7 +19,7 @@ popd
 # Set runtime variables
 PYTHON=${PYTHON:-python}
 
-case "$SHOT" in
+case "${SHOT%%_*}" in
   105073) T_LIST="25 130 175" ;;
   105078) T_LIST="20 150 270" ;;
   105084) T_LIST="10 150 270" ;;

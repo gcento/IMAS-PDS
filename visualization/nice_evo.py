@@ -8,7 +8,8 @@ It shows, for the time selected in the dashboard:
 - |Ip|, and Z and R of the current centre written
 - p' and ff' against normalised psi, now and at the start;
 - the coil currents with the reference KCURR tracks, read from the run's
-  simulink_log.csv (my_contr; see _read_reference).
+  simulink_log.csv (my_contr; see _read_reference) and shown with NICE's
+  signs (_controller_sign).
 
 Clicking on a time plot selects that time.
 
@@ -342,6 +343,21 @@ def _run_dir(ds):
     return Path(ds.encoding["source"]).parents[4]
 
 
+def _controller_sign(run_dir):
+    """Factor taking the currents of my_contr's log to NICE's signs. The controller
+    works with every current times ip_sign (its frame has Ip > 0), saved by its init in
+    the run's isoflux_refs.mat; older runs, without it, logged NICE's signs (1)."""
+    refs = run_dir / "isoflux_refs.mat"
+    if not refs.exists():
+        return 1.0
+    try:
+        from scipy.io import loadmat
+        return float(np.ravel(loadmat(refs, variable_names=["ip_sign"]).get("ip_sign", 1.0))[0])
+    except Exception:
+        logger.warning("%s not readable: references shown with the signs of the controller log", refs)
+        return 1.0
+
+
 class Plotter(BasePlotter):
     contours = param.Boolean(default=False, label="ψ contours")
     levels = param.Integer(default=20, bounds=(2, 100), doc="Number of contour levels")
@@ -356,6 +372,7 @@ class Plotter(BasePlotter):
         self._src_refs = {}     # coil -> reference line source
         self._reference = {}    # coil -> (log times, KCURR reference [kA])
         self._ref_log_size = None   # size of the controller log when last read
+        self._ref_sign = None       # controller log -> NICE's signs (_controller_sign)
         self._refs_drawn = set()    # coils whose reference line holds the last read
         self._x_range = DataRange1d(only_visible=True, range_padding=0.02)
 
@@ -638,8 +655,8 @@ class Plotter(BasePlotter):
     def _read_reference(self):
         """The references KCURR tracks, from the run's simulink_log.csv (my_contr's
         log, one row per controller step, written live): {coil: (times, current
-        [kA])}, CS1U and CS1L on the CS1 circuit, none for VS3. Re-read only when the
-        log has grown; returns whether it was."""
+        [kA])} with NICE's signs, CS1U and CS1L on the CS1 circuit, none for VS3.
+        Re-read only when the log has grown; returns whether it was."""
         ds = self._state.data.get("pf_active")
         try:
             log = _run_dir(ds) / "simulink_log.csv"
@@ -660,11 +677,13 @@ class Plotter(BasePlotter):
         if not data.size or "t" not in head:
             return False
         t = data[:, head.index("t")]
+        if self._ref_sign is None:
+            self._ref_sign = _controller_sign(log.parent)
         self._reference = {}
         for coil, k in REFERENCE_CIRCUIT.items():
             column = f"KCURR_actual_ref_{k}"
             if column in head:
-                self._reference[coil] = (t, data[:, head.index(column)] / 1e3)
+                self._reference[coil] = (t, self._ref_sign * data[:, head.index(column)] / 1e3)
         return True
 
     def _update_reference_lines(self):
